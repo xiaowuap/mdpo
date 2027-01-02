@@ -18,8 +18,9 @@ from mdpo.io import (
     save_file_checking_file_changed,
     to_files_or_content,
 )
-from mdpo.md import parse_link_references
+from mdpo.md import collect_link_references, render_link_reference
 from mdpo.md4c import (
+    BLOCK_LOCATION_NAMES,
     DEFAULT_MD4C_GENERIC_PARSER_EXTENSIONS,
     READABLE_BLOCK_NAMES,
 )
@@ -86,6 +87,7 @@ class Md2Po:
         'current_tcomment',
         'current_msgctxt',
         'link_references',
+        '_disabled_link_references',
         'disable',
         'disable_next_block',
         'enable_next_block',
@@ -131,7 +133,6 @@ class Md2Po:
         '_codespan_start_index',
         '_codespan_backticks',
         '_current_aspan_text',
-        '_current_aspan_ref_target',
         '_current_wikilink_target',
         '_inside_latexmath_display',
         '_inside_latexmath_display_text',
@@ -382,11 +383,9 @@ class Md2Po:
 
         self._inside_aspan = False
         self._current_aspan_text = ''
-        # indicates the target of the current link, which is referenced and
-        # extracted without using MD4C, so we can preserve it as referenced
-        self._current_aspan_ref_target = None
 
         self.link_references = None
+        self._disabled_link_references = set()
         self._current_wikilink_target = None
         self._current_imgspan = {}
 
@@ -413,7 +412,7 @@ class Md2Po:
             # here could happen a KeyError if someone has aborted an ,
             # enter event, in which case we do not have access to the
             # block type because ``self._current_top_level_block_type is None``
-            current_block_name = READABLE_BLOCK_NAMES[
+            current_block_name = BLOCK_LOCATION_NAMES[
                 self._current_top_level_block_type
             ]
             # TODO: when all tests added and the location feature is fully
@@ -427,10 +426,7 @@ class Md2Po:
 
             occurrence = (
                 self._current_markdown_filepath,
-                (
-                    f'block {self._current_top_level_block_number}'
-                    f' ({current_block_name})'
-                ),
+                f'b{self._current_top_level_block_number}-{current_block_name}',
             )
 
             if occurrence not in entry.occurrences:
@@ -443,6 +439,20 @@ class Md2Po:
             compare_msgstr=False,
             compare_occurrences=False,
         )
+
+        if _equal_entry and occurrence:
+            # polib splits old mdpo locations into several file names.
+            # Only replace our own matching location, leaving custom ones alone.
+            block_name = READABLE_BLOCK_NAMES[
+                self._current_top_level_block_type
+            ]
+            legacy = (
+                f'{self._current_markdown_filepath}:block '
+                f'{self._current_top_level_block_number} ({block_name})'
+            )
+            old_parts = [(part, '') for part in legacy.split()]
+            if _equal_entry.occurrences == old_parts:
+                _equal_entry.occurrences = entry.occurrences
 
         if _equal_entry and _equal_entry.msgstr:
             entry.msgstr = _equal_entry.msgstr
@@ -707,31 +717,15 @@ class Md2Po:
                         self._enterspan_replacer[span.value]
                     )
 
+        if self.link_references is None and span in (
+            md4c.SpanType.A, md4c.SpanType.IMG,
+        ):
+            self.link_references, self._disabled_link_references = (
+                collect_link_references(self.content, self.command_aliases)
+            )
+
         if span is md4c.SpanType.A:
-            # here resides the logic of discover if the current link
-            # is referenced
-            if self.link_references is None:
-                self.link_references = parse_link_references(self.content)
-
             self._inside_aspan = True
-
-            current_aspan_href = details['href'][0][1]
-            self._current_aspan_ref_target = None
-
-            if details['title']:
-                current_aspan_title = details['title'][0][1]
-                for target, href, title in self.link_references:
-                    if (
-                        href == current_aspan_href
-                        and title == current_aspan_title
-                    ):
-                        self._current_aspan_ref_target = target
-                        break
-            else:
-                for target, href, _ in self.link_references:
-                    if href == current_aspan_href:
-                        self._current_aspan_ref_target = target
-                        break
 
         elif span is md4c.SpanType.CODE:
             self._inside_codespan = True
@@ -742,9 +736,6 @@ class Md2Po:
             # save the index char of the opening backtick
             self._codespan_start_index = len(self.current_msgid) - 1
         elif span is md4c.SpanType.IMG:
-            if self.link_references is None:
-                self.link_references = parse_link_references(self.content)
-
             self._current_imgspan['src'] = details['src'][0][1]
             self._current_imgspan['title'] = '' if not details['title'] \
                 else details['title'][0][1]
@@ -782,13 +773,11 @@ class Md2Po:
                     )
 
         if span is md4c.SpanType.A:
-            if self._current_aspan_ref_target:  # referenced link
-                self.current_msgid += f'[{self._current_aspan_text}]'
-                if self._current_aspan_ref_target != self._current_aspan_text:
-                    self.current_msgid += (
-                        f'[{self._current_aspan_ref_target}]'
-                    )
-                self._current_aspan_ref_target = None
+            reference = render_link_reference(
+                self.link_references, self._current_aspan_text, details,
+            )
+            if reference:
+                self.current_msgid += reference
             else:
                 title = details['title'][0][1] if details['title'] else ''
                 if self._current_aspan_text == details['href'][0][1]:
@@ -931,6 +920,8 @@ class Md2Po:
             pre_events = self.events.get('link_reference')
 
             for target, href, title in self.link_references:
+                if (target, href, title) in self._disabled_link_references:
+                    continue
                 if pre_events:
                     skip = False
                     for event in pre_events:
@@ -1117,8 +1108,11 @@ def markdown_to_pofile(
         preserve_not_found (bool): The strings extracted from markdown that
             will not be found inside the provided PO file wouldn't be removed.
             Only has effect if ``mark_not_found_as_obsolete`` is ``False``.
-        location (bool): Store references of top-level blocks in which are
-            found the messages in PO file `#: reference` comments.
+        location (bool): Store the top-level block of each message in a
+            PO file ``#: reference`` comment. For example,
+            ``file.md:b2-ul`` refers to an unordered list in the second block.
+            Matching legacy locations such as ``file.md:block 2 (unordered
+            list)`` are updated when extracting into an existing catalog.
         extensions (list): md4c extensions used to parse markdown content,
             formatted as a list of 'pymd4c' keyword arguments. You can see all
             available at `pymd4c documentation <https://pymd4c.dcpx.org

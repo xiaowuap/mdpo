@@ -1,4 +1,4 @@
-name: Verify Python 3.10 through 3.13
+name: Verify mdpo PRs 341, 338 and 339 together
 
 on:
   push:
@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 58c9cfd98203d11e9dfc930a82969a5e1cac8eba
+          ref: 7e2f241a363152df02b7b56b5c57022e53eaf454
           persist-credentials: false
       - name: Build MD4C
         # pymd4c requires MD4C installation from source on Python >= 3.12
